@@ -1,3 +1,10 @@
+> [!WARNING]
+> **Experimental GPU Acceleration Demo — Not a Source of Truth**
+>
+> This repository is a **research prototype and proof-of-concept demonstrating GPU/CUDA speedup potential**. It has **not** been formally validated for clinical, diagnostic, operational, or production scientific use — please **do not** use it as a sole source of truth or for medical, clinical, or mission-critical decisions.
+>
+> I'd love to explore **independent validation, edge-case testing, and comparisons against reference CPU pipelines** — if you're a domain expert or researcher interested in verifying or extending these results, please open an issue or PR!
+
 # skato-gpu
 
 **Zero-dependency open-source CUDA C++17 biobank-scale `SAIGE-SPA` + rare-variant `SKAT-O` / `ACAT-V` association engine — evaluating 5.05 billion genotypes (`N = 50,000 × M = 101,000`, 2,000 genes) in 1.58 seconds on a consumer RTX 2070 (1.18 GB VRAM) with 14-digit GPU-vs-CPU agreement.**
