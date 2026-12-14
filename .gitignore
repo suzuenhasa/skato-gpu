@@ -1,0 +1,9 @@
+build/
+data/
+skato-gpu
+*.o
+*.tsv
+results/biobank_*/
+results/real1kg_*/
+__pycache__/
+*.pyc
