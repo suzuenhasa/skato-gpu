@@ -49,6 +49,107 @@ __device__ __forceinline__ double block_reduce_sum_d(double val, double* smem) {
 }
 
 // ============================================================================
+// Pure FP32 Hi-Lo (Double-Single, ~48-bit significand, ZERO .f64 PTX ops!)
+// ============================================================================
+struct ds { float hi; float lo; };
+
+static inline float2 to_f2(double v) {
+    float hi = static_cast<float>(v);
+    float lo = static_cast<float>(v - static_cast<double>(hi));
+    return make_float2(hi, lo);
+}
+__device__ __forceinline__ ds quick_two_sum(float a, float b) {
+    float s = __fadd_rn(a, b);
+    return { s, __fsub_rn(b, __fsub_rn(s, a)) };
+}
+__device__ __forceinline__ ds two_sum(float a, float b) {
+    float s  = __fadd_rn(a, b);
+    float bb = __fsub_rn(s, a);
+    return { s, __fadd_rn(__fsub_rn(a, __fsub_rn(s, bb)), __fsub_rn(b, bb)) };
+}
+__device__ __forceinline__ ds two_prod(float a, float b) {
+    float p = __fmul_rn(a, b);
+    return { p, __fmaf_rn(a, b, -p) };
+}
+__device__ __forceinline__ ds ds_add(ds a, ds b) {
+    ds s = two_sum(a.hi, b.hi);
+    return quick_two_sum(s.hi, __fadd_rn(s.lo, __fadd_rn(a.lo, b.lo)));
+}
+__device__ __forceinline__ ds ds_sub(ds a, ds b) { return ds_add(a, {-b.hi, -b.lo}); }
+__device__ __forceinline__ ds ds_add_f(ds a, float b) {
+    ds s = two_sum(a.hi, b);
+    return quick_two_sum(s.hi, __fadd_rn(s.lo, a.lo));
+}
+__device__ __forceinline__ ds ds_mul(ds a, ds b) {
+    ds p = two_prod(a.hi, b.hi);
+    return quick_two_sum(p.hi, __fadd_rn(p.lo, __fmaf_rn(a.hi, b.lo, __fmul_rn(a.lo, b.hi))));
+}
+__device__ __forceinline__ ds ds_mul_f(ds a, float b) {
+    ds p = two_prod(a.hi, b);
+    return quick_two_sum(p.hi, __fmaf_rn(a.lo, b, p.lo));
+}
+__device__ __forceinline__ ds ds_div(ds a, ds b) {
+    float q1 = __fdiv_rn(a.hi, b.hi);
+    ds r = ds_sub(a, ds_mul_f(b, q1));
+    return quick_two_sum(q1, __fdiv_rn(r.hi, b.hi));
+}
+__device__ __forceinline__ ds ds_sqrt(ds a) {
+    if (a.hi <= 0.0f) return {0.0f, 0.0f};
+    float y = sqrtf(a.hi);
+    return ds_mul_f(ds_add({y, 0.0f}, ds_div(a, {y, 0.0f})), 0.5f);
+}
+__device__ __forceinline__ ds ds_exp(ds x) {
+    if (x.hi < -86.0f) return {0.0f, 0.0f};
+    if (x.hi >  86.0f) return {2.235247e37f, 0.0f};
+    constexpr float INV_LN2 =  1.442695022f;
+    constexpr float LN2_HI  =  6.931471825e-01f;
+    constexpr float LN2_LO  = -1.904654212e-09f;
+    float kf = rintf(__fmul_rn(x.hi, INV_LN2));
+    int k = static_cast<int>(kf);
+    ds r = ds_sub(x, ds_mul_f({LN2_HI, LN2_LO}, kf));
+    float rf = r.hi;
+    float tail = 2.0876757e-9f;
+    tail = __fmaf_rn(tail, rf, 2.5052108e-8f);
+    tail = __fmaf_rn(tail, rf, 2.7557319e-7f);
+    tail = __fmaf_rn(tail, rf, 2.7557319e-6f);
+    tail = __fmaf_rn(tail, rf, 2.4801587e-5f);
+    tail = __fmaf_rn(tail, rf, 1.9841270e-4f);
+    ds p = ds_add_f({1.388888923e-03f, -3.363109444e-11f}, __fmul_rn(rf, tail));
+    p = ds_add({8.333333768e-03f, -4.346172033e-10f}, ds_mul(r, p));
+    p = ds_add({4.166666791e-02f, -1.241763470e-09f}, ds_mul(r, p));
+    p = ds_add({1.666666716e-01f, -4.967053879e-09f}, ds_mul(r, p));
+    p = ds_add({5.000000000e-01f,  0.000000000e+00f}, ds_mul(r, p));
+    p = ds_add_f(ds_mul(r, p), 1.0f);
+    ds ex = ds_add_f(ds_mul(r, p), 1.0f);
+    float sc = __int_as_float((k + 127) << 23);
+    return { __fmul_rn(ex.hi, sc), __fmul_rn(ex.lo, sc) };
+}
+__device__ __forceinline__ ds ds_log(ds a) {
+    float y0 = logf(a.hi);
+    ds e = ds_add_f(ds_mul(a, ds_exp({-y0, 0.0f})), -1.0f);
+    ds corr = ds_add_f(e, __fmul_rn(-0.5f, __fmul_rn(e.hi, e.hi)));
+    return ds_add_f(corr, y0);
+}
+__device__ __forceinline__ ds warp_reduce_sum_ds(ds val) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float oh = __shfl_down_sync(0xFFFFFFFFu, val.hi, offset);
+        float ol = __shfl_down_sync(0xFFFFFFFFu, val.lo, offset);
+        val = ds_add(val, {oh, ol});
+    }
+    return val;
+}
+__device__ __forceinline__ ds block_reduce_sum_ds(ds val, float2* smem) {
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    val = warp_reduce_sum_ds(val);
+    if (lane == 0) smem[wid] = make_float2(val.hi, val.lo);
+    __syncthreads();
+    ds v = (threadIdx.x < (blockDim.x >> 5)) ? ds{smem[lane].x, smem[lane].y} : ds{0.0f, 0.0f};
+    if (wid == 0) v = warp_reduce_sum_ds(v);
+    return v;
+}
+
+// ============================================================================
 // STEP 1 KERNELS: Matrix-Free 2-Bit GRM Matvec K * v = (1/M_grm) * Z * (Z^T * v)
 // Zero O(N^2) dense GRM memory!
 // ============================================================================
@@ -333,6 +434,211 @@ __global__ void gpu_single_var_score_spa_kernel(
                 if (p_spa < 1e-300) p_spa = 1e-300;
                 if (p_spa > 1.0) p_spa = 1.0;
                 d_out_pspa[j] = p_spa;
+                d_out_spaused[j] = 1u;
+            }
+        }
+    }
+}
+
+// Pure FP32 Hi-Lo Step 2A Single-Variant Score + Exact GPU SAIGE-SPA Kernel (ZERO .f64 PTX ops!)
+// Outputs exact z_norm & z_spa (float2) so host computes erfc(|z|/sqrt(2)) down to 1e-300 with zero FP32 underflow!
+__global__ void gpu_single_var_score_spa_hilo_kernel(
+    const uint32_t* __restrict__ d_bits,
+    const float* __restrict__ d_maf,
+    const float* __restrict__ d_X,
+    const float* __restrict__ d_mu,
+    const float* __restrict__ d_W,
+    const float* __restrict__ d_res,
+    const float2* __restrict__ d_XtWX_inv,
+    const float2* __restrict__ d_Xtres,
+    float2* __restrict__ d_out_T,
+    float2* __restrict__ d_out_V,
+    float2* __restrict__ d_out_znorm,
+    float2* __restrict__ d_out_zspa,
+    uint8_t* __restrict__ d_out_spaused,
+    int N,
+    int C,
+    int words_per_var,
+    int var_offset,
+    int n_vars_chunk,
+    float var_ratio_hi,
+    float var_ratio_lo)
+{
+    int local_j = blockIdx.x;
+    if (local_j >= n_vars_chunk) return;
+    int j = var_offset + local_j;
+    size_t row_off = static_cast<size_t>(local_j) * words_per_var;
+    float maf = d_maf[j];
+
+    ds acc_T = {0.0f, 0.0f};
+    ds acc_V = {0.0f, 0.0f};
+    ds acc_gWX[MAX_COV];
+    for (int c = 0; c < C; ++c) acc_gWX[c] = {0.0f, 0.0f};
+
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        float gf = unpack_geno(d_bits, row_off, i, maf);
+        if (gf != 0.0f) {
+            float wi = d_W[i];
+            acc_T = ds_add(acc_T, two_prod(gf, d_res[i]));
+            ds gw = two_prod(gf, wi);
+            acc_V = ds_add(acc_V, ds_mul_f(gw, gf));
+            const float* Xi = d_X + static_cast<size_t>(i) * C;
+            for (int c = 0; c < C; ++c) {
+                acc_gWX[c] = ds_add(acc_gWX[c], ds_mul_f(gw, Xi[c]));
+            }
+        }
+    }
+
+    __shared__ float2 smem[16];
+    __shared__ float2 s_gWX[MAX_COV];
+    __shared__ float2 s_beta[MAX_COV];
+    __shared__ float2 s_V0;
+    __shared__ float2 s_q;
+    __shared__ int s_run_spa;
+
+    ds tot_T = block_reduce_sum_ds(acc_T, smem);
+    ds tot_V = block_reduce_sum_ds(acc_V, smem);
+    for (int c = 0; c < C; ++c) {
+        ds vc = block_reduce_sum_ds(acc_gWX[c], smem);
+        if (threadIdx.x == 0) s_gWX[c] = make_float2(vc.hi, vc.lo);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        ds vr = {var_ratio_hi, var_ratio_lo};
+        ds proj_V = {0.0f, 0.0f};
+        ds proj_T = {0.0f, 0.0f};
+        for (int c = 0; c < C; ++c) {
+            ds bc = {0.0f, 0.0f};
+            for (int k = 0; k < C; ++k) {
+                float2 iv = d_XtWX_inv[c * C + k];
+                float2 gk = s_gWX[k];
+                bc = ds_add(bc, ds_mul({iv.x, iv.y}, {gk.x, gk.y}));
+            }
+            s_beta[c] = make_float2(bc.hi, bc.lo);
+            float2 gc = s_gWX[c];
+            float2 xr = d_Xtres[c];
+            proj_V = ds_add(proj_V, ds_mul({gc.x, gc.y}, bc));
+            proj_T = ds_add(proj_T, ds_mul(bc, {xr.x, xr.y}));
+        }
+        ds T_adj = ds_sub(tot_T, proj_T);
+        ds V0 = ds_sub(tot_V, proj_V);
+        if (V0.hi < 1e-12f) V0 = {0.0f, 0.0f};
+        ds V = ds_mul(vr, V0);
+        s_V0 = make_float2(V0.hi, V0.lo);
+
+        ds z = {0.0f, 0.0f};
+        if (V.hi > 1e-12f) z = ds_div(T_adj, ds_sqrt(V));
+        d_out_T[j] = make_float2(T_adj.hi, T_adj.lo);
+        d_out_V[j] = make_float2(V.hi, V.lo);
+        d_out_znorm[j] = make_float2(z.hi, z.lo);
+        d_out_zspa[j] = make_float2(z.hi, z.lo);
+        d_out_spaused[j] = 0u;
+
+        s_run_spa = (V0.hi > 1e-12f && fabsf(z.hi) > 2.0f) ? 1 : 0;
+        ds qv = (V0.hi > 1e-12f) ? ds_div(T_adj, ds_sqrt(vr)) : ds{0.0f, 0.0f};
+        s_q = make_float2(qv.hi, qv.lo);
+    }
+    __syncthreads();
+    if (!s_run_spa) return;
+
+    ds beta_reg[MAX_COV];
+    for (int c = 0; c < C; ++c) beta_reg[c] = {s_beta[c].x, s_beta[c].y};
+
+    __shared__ float2 s_t, s_tlo, s_thi, s_K, s_K2;
+    __shared__ int s_has_lo, s_has_hi, s_converged;
+
+    if (threadIdx.x == 0) {
+        ds t0 = ds_div({s_q.x, s_q.y}, {s_V0.x, s_V0.y});
+        if (t0.hi >  20.0f) t0 = { 20.0f, 0.0f};
+        if (t0.hi < -20.0f) t0 = {-20.0f, 0.0f};
+        s_t = make_float2(t0.hi, t0.lo);
+        s_tlo = make_float2(-50.0f, 0.0f);
+        s_thi = make_float2( 50.0f, 0.0f);
+        s_has_lo = 0; s_has_hi = 0;
+        s_K = make_float2(0.0f, 0.0f);
+        s_K2 = s_V0;
+        s_converged = 0;
+    }
+    __syncthreads();
+
+    const ds q_target = {s_q.x, s_q.y};
+
+    for (int iter = 0; iter < 25; ++iter) {
+        ds t_cur = {s_t.x, s_t.y};
+        ds l_K = {0.0f, 0.0f}, l_K1 = {0.0f, 0.0f}, l_K2 = {0.0f, 0.0f};
+
+        for (int i = threadIdx.x; i < N; i += blockDim.x) {
+            float gf = unpack_geno(d_bits, row_off, i, maf);
+            const float* Xi = d_X + static_cast<size_t>(i) * C;
+            ds xb = {0.0f, 0.0f};
+            for (int c = 0; c < C; ++c) xb = ds_add(xb, ds_mul_f(beta_reg[c], Xi[c]));
+            ds gt = ds_sub({gf, 0.0f}, xb);
+            float mu_f = d_mu[i];
+            ds mu_i = {mu_f, 0.0f};
+            ds one_m_mu = ds_sub({1.0f, 0.0f}, mu_i);
+            ds tg = ds_mul(t_cur, gt);
+
+            ds log_term, p_t;
+            if (tg.hi >= 0.0f) {
+                ds em = ds_exp({-tg.hi, -tg.lo});
+                ds denom = ds_add(ds_mul(one_m_mu, em), mu_i);
+                if (denom.hi < 1e-35f) denom = {1e-35f, 0.0f};
+                log_term = ds_add(tg, ds_log(denom));
+                p_t = ds_div(mu_i, denom);
+            } else {
+                ds ep = ds_exp(tg);
+                ds denom = ds_add(one_m_mu, ds_mul(mu_i, ep));
+                if (denom.hi < 1e-35f) denom = {1e-35f, 0.0f};
+                log_term = ds_log(denom);
+                p_t = ds_div(ds_mul(mu_i, ep), denom);
+            }
+            l_K  = ds_add(l_K,  ds_sub(log_term, ds_mul_f(tg, mu_f)));
+            l_K1 = ds_add(l_K1, ds_mul(gt, ds_sub(p_t, mu_i)));
+            l_K2 = ds_add(l_K2, ds_mul(ds_mul(gt, gt), ds_mul(p_t, ds_sub({1.0f, 0.0f}, p_t))));
+        }
+
+        ds K_tot  = block_reduce_sum_ds(l_K, smem);
+        ds K1_tot = block_reduce_sum_ds(l_K1, smem);
+        ds K2_tot = block_reduce_sum_ds(l_K2, smem);
+
+        if (threadIdx.x == 0) {
+            ds diff = ds_sub(K1_tot, q_target);
+            s_K = make_float2(K_tot.hi, K_tot.lo);
+            s_K2 = make_float2(K2_tot.hi, K2_tot.lo);
+            if (diff.hi < 0.0f) { s_tlo = make_float2(t_cur.hi, t_cur.lo); s_has_lo = 1; }
+            else                { s_thi = make_float2(t_cur.hi, t_cur.lo); s_has_hi = 1; }
+            if (fabsf(diff.hi) <= 1e-8f * fmaxf(1.0f, fabsf(q_target.hi))) {
+                s_converged = 1;
+            } else {
+                ds tlo = {s_tlo.x, s_tlo.y}, thi = {s_thi.x, s_thi.y};
+                ds t_new = (K2_tot.hi > 1e-14f) ? ds_sub(t_cur, ds_div(diff, K2_tot)) : ds_mul_f(ds_add(tlo, thi), 0.5f);
+                if (s_has_lo && s_has_hi && (t_new.hi <= tlo.hi || t_new.hi >= thi.hi)) {
+                    t_new = ds_mul_f(ds_add(tlo, thi), 0.5f);
+                }
+                if (t_new.hi >  50.0f) t_new = { 50.0f, 0.0f};
+                if (t_new.hi < -50.0f) t_new = {-50.0f, 0.0f};
+                if (fabsf(ds_sub(t_new, t_cur).hi) < 1e-11f) s_converged = 1;
+                s_t = make_float2(t_new.hi, t_new.lo);
+            }
+        }
+        __syncthreads();
+        if (s_converged) break;
+    }
+
+    if (threadIdx.x == 0) {
+        ds t_hat = {s_t.x, s_t.y};
+        ds K_val = {s_K.x, s_K.y};
+        ds K2_val = {s_K2.x, s_K2.y};
+        ds arg = ds_mul_f(ds_sub(ds_mul(t_hat, q_target), K_val), 2.0f);
+        if (arg.hi > 1e-14f && K2_val.hi > 1e-14f && fabsf(t_hat.hi) > 1e-10f) {
+            ds w = ds_sqrt(arg);
+            if (t_hat.hi < 0.0f) w = {-w.hi, -w.lo};
+            ds v = ds_mul(t_hat, ds_sqrt(K2_val));
+            ds ratio = ds_div(v, w);
+            if (ratio.hi > 1e-12f && ratio.hi < 1e12f) {
+                ds z_spa = ds_add(w, ds_div(ds_log(ratio), w));
+                d_out_zspa[j] = make_float2(z_spa.hi, z_spa.lo);
                 d_out_spaused[j] = 1u;
             }
         }
@@ -940,7 +1246,8 @@ static void finalize_genes_parallel(const GenoMatrix& gm,
 PipelineRunResult run_skato_gpu_pipeline(const GenoMatrix& gm,
                                          bool fit_grm_glmm,
                                          int max_pql_iters,
-                                         int n_var_ratio_snps) {
+                                         int n_var_ratio_snps,
+                                         bool use_hilo) {
     Timer t_all;
     PipelineRunResult out;
     const int N = gm.n_samples;
@@ -1004,19 +1311,57 @@ PipelineRunResult run_skato_gpu_pipeline(const GenoMatrix& gm,
 
     // Step 2A: Single-Variant Exact GPU SAIGE-SPA across ALL M variants!
     Timer t_s2a;
-    gpu_single_var_score_spa_kernel<<<M, 128>>>(
-        d_bits, d_maf, d_X, d_mu, d_W, d_res, d_XtWX_inv, d_Xtres,
-        d_T, d_V, d_pnorm, d_pspa, d_spaused,
-        N, C, gm.words_per_var, 0, M, out.null_model.var_ratio);
-    CUDA_CHECK(cudaDeviceSynchronize());
-
     std::vector<double> h_T(M), h_V(M), h_pnorm(M), h_pspa(M);
     std::vector<uint8_t> h_spaused(M);
-    CUDA_CHECK(cudaMemcpy(h_T.data(), d_T, var_d_bytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_V.data(), d_V, var_d_bytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_pnorm.data(), d_pnorm, var_d_bytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_pspa.data(), d_pspa, var_d_bytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_spaused.data(), d_spaused, M * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+    if (use_hilo) {
+        std::vector<float2> h_xinv2(C * C), h_xres2(C);
+        for (int i = 0; i < C * C; ++i) h_xinv2[i] = to_f2(out.null_model.XtWX_inv[i]);
+        for (int i = 0; i < C; ++i) h_xres2[i] = to_f2(Xtres[i]);
+        float2 *d_xinv2 = nullptr, *d_xres2 = nullptr, *d_T2 = nullptr, *d_V2 = nullptr, *d_zn2 = nullptr, *d_zs2 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_xinv2, C * C * sizeof(float2)));
+        CUDA_CHECK(cudaMalloc(&d_xres2, C * sizeof(float2)));
+        CUDA_CHECK(cudaMalloc(&d_T2, static_cast<size_t>(M) * sizeof(float2)));
+        CUDA_CHECK(cudaMalloc(&d_V2, static_cast<size_t>(M) * sizeof(float2)));
+        CUDA_CHECK(cudaMalloc(&d_zn2, static_cast<size_t>(M) * sizeof(float2)));
+        CUDA_CHECK(cudaMalloc(&d_zs2, static_cast<size_t>(M) * sizeof(float2)));
+        CUDA_CHECK(cudaMemcpy(d_xinv2, h_xinv2.data(), C * C * sizeof(float2), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_xres2, h_xres2.data(), C * sizeof(float2), cudaMemcpyHostToDevice));
+
+        float2 vr2 = to_f2(out.null_model.var_ratio);
+        gpu_single_var_score_spa_hilo_kernel<<<M, 128>>>(
+            d_bits, d_maf, d_X, d_mu, d_W, d_res, d_xinv2, d_xres2,
+            d_T2, d_V2, d_zn2, d_zs2, d_spaused,
+            N, C, gm.words_per_var, 0, M, vr2.x, vr2.y);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float2> oT(M), oV(M), oZn(M), oZs(M);
+        CUDA_CHECK(cudaMemcpy(oT.data(), d_T2, static_cast<size_t>(M) * sizeof(float2), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(oV.data(), d_V2, static_cast<size_t>(M) * sizeof(float2), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(oZn.data(), d_zn2, static_cast<size_t>(M) * sizeof(float2), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(oZs.data(), d_zs2, static_cast<size_t>(M) * sizeof(float2), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_spaused.data(), d_spaused, M * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+        for (int j = 0; j < M; ++j) {
+            h_T[j] = static_cast<double>(oT[j].x) + static_cast<double>(oT[j].y);
+            h_V[j] = static_cast<double>(oV[j].x) + static_cast<double>(oV[j].y);
+            double zn = static_cast<double>(oZn[j].x) + static_cast<double>(oZn[j].y);
+            double zs = static_cast<double>(oZs[j].x) + static_cast<double>(oZs[j].y);
+            h_pnorm[j] = (h_V[j] > 1e-12) ? std::clamp(std::erfc(std::fabs(zn) * 0.7071067811865475244), 1e-300, 1.0) : 1.0;
+            h_pspa[j]  = (h_V[j] > 1e-12) ? std::clamp(std::erfc(std::fabs(zs) * 0.7071067811865475244), 1e-300, 1.0) : 1.0;
+        }
+        cudaFree(d_xinv2); cudaFree(d_xres2); cudaFree(d_T2); cudaFree(d_V2); cudaFree(d_zn2); cudaFree(d_zs2);
+    } else {
+        gpu_single_var_score_spa_kernel<<<M, 128>>>(
+            d_bits, d_maf, d_X, d_mu, d_W, d_res, d_XtWX_inv, d_Xtres,
+            d_T, d_V, d_pnorm, d_pspa, d_spaused,
+            N, C, gm.words_per_var, 0, M, out.null_model.var_ratio);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        CUDA_CHECK(cudaMemcpy(h_T.data(), d_T, var_d_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_V.data(), d_V, var_d_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_pnorm.data(), d_pnorm, var_d_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_pspa.data(), d_pspa, var_d_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_spaused.data(), d_spaused, M * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+    }
     out.ms_step2_single = t_s2a.ms();
 
     out.var_res.resize(M);

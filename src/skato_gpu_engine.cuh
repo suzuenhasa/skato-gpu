@@ -61,7 +61,8 @@ struct PipelineRunResult {
 PipelineRunResult run_skato_gpu_pipeline(const GenoMatrix& gm,
                                          bool fit_grm_glmm = true,
                                          int max_pql_iters = 8,
-                                         int n_var_ratio_snps = 25);
+                                         int n_var_ratio_snps = 25,
+                                         bool use_hilo = false);
 
 // Exact Pure-CPU Reference Oracle (1 thread or multi-thread) for bit-exact verification & speedup benchmarking!
 PipelineRunResult run_skato_cpu_oracle(const GenoMatrix& gm,

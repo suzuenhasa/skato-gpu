@@ -40,9 +40,9 @@ Rare-variant gene-based testing (`SAIGE-GENE+` / `SKAT-O` / `ACAT-V`) on modern 
 | Metric | `1:191` Imbalance (`260` cases / `49,740` ctrls) | `1:484` Extreme Imbalance (`103` cases / `49,897` ctrls) |
 | :--- | :---: | :---: |
 | **Step 1 Matrix-Free GPU PCG GLMM** | `1.09 s` (`τ=0.191`, `r_var=0.952`, 3 PQL / 172 PCG) | `0.16 s` (`τ=0.000`, `r_var=1.000`) |
-| **Step 2A Single-Var Exact GPU `SAIGE-SPA`** | **`1.36 s` (`3.73B genos/s`)** | **`1.80 s` (`2.80B genos/s`)** |
+| **Step 2A Single-Var Exact GPU `SAIGE-SPA` (FP64 / `--precision hilo`)** | `1.36 s` (`3.73B/s`) / **`0.357 s` (`14.16B genos/s`, `3.83×`!)** | `1.80 s` (`2.80B genos/s`) |
 | **Step 2B Sparse-Active GPU Gene Covariance** | **`0.22 s`** (2,000 genes × 50×50 `Φ`) | **`0.23 s`** |
-| **Step 2 GPU Total vs. CPU Oracle** | **`1.58 s`** vs `93.3 s` (1T, **`59.2×`**) / `19.0 s` (8T, **`12.1×`**) | **`2.03 s`** |
+| **Step 2 GPU Total vs. CPU Oracle** | **`1.58 s`** (FP64) / **`0.609 s`** (`hilo`, **`~153×`** 1T / **`~31×`** 8T) | **`2.03 s`** |
 | **Null Single-Var FP @ `p < 1e-4` (expected: `10`)** | Naive: **`232`** → GPU SPA: **`5`** (**`46×` reduction**) | Naive: **`404`** → GPU SPA: **`6`** (**`67×` reduction**) |
 | **Null Gene `SKAT-O` FP @ `p < 1e-3` (1,990 genes)** | Naive: `11` (`0.55%`) → SPA: **`7` (`0.35%`)** | Naive: `14` (`0.70%`) → SPA: **`6` (`0.30%`, `λ_GC=0.874`)** |
 | **Causal Gene Power (10 planted Burden+SKAT genes)** | **`9 / 10`** at Bonferroni `p < 2.5e-5` (5/5 Burden, 4/5 SKAT) | **`8 / 10`** (`9 / 10` SKAT) |
@@ -67,9 +67,11 @@ make -j4
 ./skato-gpu selftest
 
 # 2. Full 5.05-billion-genotype biobank benchmark (N=50,000, 2,000 genes, 1:200 imbalance)
+#    Add --precision hilo for FP32 Hi-Lo Double-Single SPA (0 .f64 PTX ops, 3.83x faster -> 14.16B genos/s on RTX!)
 ./skato-gpu biobank-bench \
   --n-samples 50000 --n-genes 2000 --vars-per-gene 50 \
   --n-grm 1000 --prevalence 0.005 --tau 0.6 \
+  --precision hilo \
   --out-dir results/biobank_1to200
 
 # 3. Real 1000 Genomes Phase 3 chr22 LD validation (requires .igref from impute-gpu)

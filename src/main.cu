@@ -53,12 +53,14 @@ static double median_lambda_gc(const std::vector<double>& pvals) {
     return med / 0.454936423119572; // median of chi^2_1
 }
 
-static int cmd_selftest() {
+static int cmd_selftest(const CliArgs& args) {
+    bool use_hilo = (args.get("precision", "fp64") == "hilo");
     print_gpu_banner();
-    std::printf("[selftest] Simulating N=6,000 x M=1,500 (60 genes x 25 rare vars, 1:100 case:control) + GPU vs CPU oracle...\n");
+    std::printf("[selftest:%s] Simulating N=6,000 x M=1,500 (60 genes x 25 rare vars, 1:100 case:control) + GPU vs CPU oracle...\n",
+                use_hilo ? "hilo" : "fp64");
     GenoMatrix gm = simulate_biobank_cohort(6000, 60, 25, 400, 0.01, 0.4, true, 42);
 
-    PipelineRunResult gpu = run_skato_gpu_pipeline(gm, true, 6, 20);
+    PipelineRunResult gpu = run_skato_gpu_pipeline(gm, true, 6, 20, use_hilo);
     PipelineRunResult cpu1 = run_skato_cpu_oracle(gm, gpu.null_model, 1);
     PipelineRunResult cpu8 = run_skato_cpu_oracle(gm, gpu.null_model, 8);
 
@@ -216,8 +218,9 @@ static int cmd_biobank_bench(const CliArgs& args) {
     std::string out_dir = args.get("out-dir", "results/biobank");
     bool run_cpu_sub = (args.get_i("cpu-bench", 1) != 0);
 
+    bool use_hilo = (args.get("precision", "fp64") == "hilo");
     GenoMatrix gm = simulate_biobank_cohort(n_samples, n_genes, vpg, n_grm, prev, tau, true, 42);
-    PipelineRunResult gpu = run_skato_gpu_pipeline(gm, true, 6, 25);
+    PipelineRunResult gpu = run_skato_gpu_pipeline(gm, true, 6, 25, use_hilo);
     save_and_summarize(gm, gpu, out_dir, "biobank");
 
     // Apples-to-apples CPU timing on exact same N=50,000 samples (first 100 genes = 5,000 rare variants, scaled x20!)
@@ -261,8 +264,9 @@ static int cmd_real_1kg(const CliArgs& args) {
     std::string out_dir = args.get("out-dir", "results/1kg");
 
     print_gpu_banner();
+    bool use_hilo = (args.get("precision", "fp64") == "hilo");
     GenoMatrix gm = load_real_1kg_igref_cohort(igref, prev, true, 101);
-    PipelineRunResult gpu = run_skato_gpu_pipeline(gm, true, 6, 25);
+    PipelineRunResult gpu = run_skato_gpu_pipeline(gm, true, 6, 25, use_hilo);
     save_and_summarize(gm, gpu, out_dir, "real1kg_chr22");
 
     PipelineRunResult cpu8 = run_skato_cpu_oracle(gm, gpu.null_model, 8);
@@ -280,7 +284,7 @@ int main(int argc, char** argv) {
             print_usage();
             return 0;
         }
-        if (args.cmd == "selftest") return cmd_selftest();
+        if (args.cmd == "selftest") return cmd_selftest(args);
         if (args.cmd == "biobank-bench") return cmd_biobank_bench(args);
         if (args.cmd == "real-1kg") return cmd_real_1kg(args);
         std::fprintf(stderr, "Unknown command: %s\n", args.cmd.c_str());
